@@ -6,15 +6,55 @@ from torch import Tensor, nn
 from torch.nn.utils.rnn import pack_sequence, unpack_sequence
 
 
+def sequence_mask(
+        lengths: Tensor,
+        seq_len: int,
+        device: torch.device | str | None = None
+) -> Tensor:
+    device = lengths.device if device is None else device
+    positions = torch.arange(seq_len, device=device)
+    return positions.unsqueeze(0) < lengths.unsqueeze(1)
+
+
 def compute_flashback_weighs(
         timestamps: Tensor,
         latitudes: Tensor,
         longitudes: Tensor,
-        valid: Tensor,
+        lengths: Tensor,
         lambda_t: float = 0.1,
         lambda_s: float = 100.0,
         eps: float = 1e-10
 ) -> Tensor:
+    """Compute Flashback Weights.
+
+    Params:
+        - timestamps: [B, L] Tensor, Unix Timestamp.
+        - latitudes: [B, L] Tensor, float latitudes without normalization.
+        - longitudes: [B, L] Tensor, float longitudes without normalization.
+        - lengths: [B, ] Tensor, real length for each sequence in the batch.
+        - lambda_t: a float parameter for temporal weighting.
+        - lambda_s: a float parameter for spatial weighting.
+        - eps: epsilon for numberical stability.
+
+    Return:
+        a [B, L, L] weight Tensor.
+        the weight [b, i, j] denotes the normalized contribution of
+        hidden states j to hidden states i in sequence b.
+    """
+    seq_len = timestamps.size(1)
+    device = timestamps.device
+
+    valid = sequence_mask(lengths, seq_len, device)
+    causal = torch.ones(
+        seq_len, seq_len,
+        dtype=torch.bool,
+        device=device
+    ).tril()
+    mask = (
+        causal & valid.unsqueeze(2) & valid.unsqueeze(1)
+    )
+
+
     latitudes = latitudes.to(
         torch.promote_types(latitudes.dtype, torch.float32)
     )
@@ -41,7 +81,6 @@ def compute_flashback_weighs(
         - lambda_s * delta_s
     )
 
-    mask = (valid[:, :, None] & valid[:, None, :]).tril()
     weights = (weights + eps).masked_fill(~mask, 0.0)
 
     return weights / weights.sum(dim=-1, keepdim=True).clamp_min(1.0)
@@ -101,20 +140,36 @@ class Flashback(nn.Module):
             latitudes: Tensor,
             longitudes: Tensor,
             user_ids: Tensor,
-            lengths: Sequence[int]
+            lengths: Tensor
     ) -> Tensor:
+        seq_len = locations.size(-1)
+        valid = sequence_mask(lengths, seq_len)
+
         x = self.embed_layer(locations)
 
-        x_packed = pack_sequence(
-            list(x.split(lengths)),
-            enforce_sorted=False
+        hidden_states, _ = self.rnn(x)
+        hidden_states = hidden_states.masked_fill(~valid, 0.0)
+
+        weights = compute_flashback_weighs(
+            timestamps, 
+            latitudes,
+            longitudes,
+            lengths,
+            self.lambda_t,
+            self.lambda_s
         )
 
-        hidden_packed, _ = self.rnn(x_packed)
+        hidden_states = torch.bmm(
+            weights.to(hidden_states.dtype),
+            hidden_states
+        )
 
-        hidden_states = unpack_sequence(hidden_packed)
+        if self.uid_embed is not None:
+            uid_emb = self.uid_embed(user_ids)
+            uid_emb = uid_emb[:, None, :].expand(-1, seq_len, -1)
+            hidden_states = torch.cat([
+                hidden_states, 
+                uid_emb
+            ], dim=-1)
 
-        coords = torch.stack((latitudes, longitudes), dim=-1)
-
-        time_sequences = timestamps.split(lengths)
-        coord_sequences = coords.split(lengths)
+        return self.pred_head(hidden_states), valid

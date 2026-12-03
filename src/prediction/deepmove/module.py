@@ -6,14 +6,14 @@ from typing import NamedTuple, Sequence, Optional, Literal
 
 import torch
 from torch import Tensor, nn
-from torch.nn.utils.rnn import pack_sequence
+from torch.nn.utils.rnn import pad_sequence
 
 
 def pad_ragged(
         x: Tensor,
         lengths: Tensor
 ) -> tuple[Tensor, Tensor]:
-    padded = pack_sequence(
+    padded = pad_sequence(
         x.split(lengths.tolist(), dim=0),
         batch_first=True,
         padding_value=0.0
