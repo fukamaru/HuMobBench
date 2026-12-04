@@ -3,6 +3,9 @@ import struct
 import numpy as np
 from pathlib import Path
 
+import torch
+from torch import Tensor
+
 
 def read_idx(
         path: str | Path,
@@ -56,3 +59,13 @@ def read_user_sessionwise_offsetss(
     start, end = user_offsets[user_idx], user_offsets[user_idx+1]
     userwise_session_offsets = session_offsets[start:end+1]
     return userwise_session_offsets[session_idx], userwise_session_offsets[session_idx+1]
+
+
+def sequence_mask(
+        lengths: Tensor,
+        seq_len: int,
+        device: torch.device | str | None = None
+) -> Tensor:
+    device = lengths.device if device is None else device
+    positions = torch.arange(seq_len, device=device)
+    return positions.unsqueeze(0) < lengths.unsqueeze(1)
